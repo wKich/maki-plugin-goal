@@ -61,7 +61,7 @@ local function entry(session_id)
 end
 
 local function warn(action, err)
-  maki.log.warn(string.format("maki-goal: %s: %s", action, tostring(err)))
+  maki.log.warn(string.format("maki-plugin-goal: %s: %s", action, tostring(err)))
 end
 
 local function add_active_time(goal)

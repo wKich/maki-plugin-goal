@@ -1,6 +1,6 @@
 local M = {}
 
-local DIR_NAME = "maki-goal"
+local DIR_NAME = "maki-plugin-goal"
 local SETTINGS_FILE = "settings.json"
 local STATE_FILE = "goal.json"
 local MAX_OBJECTIVE = 4000
