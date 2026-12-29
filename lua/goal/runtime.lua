@@ -1,9 +1,16 @@
 local State = require("goal.state")
 local Status = require("goal.status")
+local Reviewer = require("goal.reviewer")
 
 local M = {}
 
 local sessions = {}
+
+local BACKGROUND_WAIT_REASON = "waiting for background work"
+local REVIEWER_MAX_ATTEMPTS = 2
+local MAX_BLOCKER_EVIDENCE = 4000
+local REVIEWER_NAME = "goal-reviewer"
+local NO_TOOLS = maki.json.decode("[]") or {}
 
 local function make_boot_id()
   local sec, usec = 0, 0
@@ -54,6 +61,9 @@ local function entry(session_id)
       run = nil,
       timer = nil,
       objective_reminder = false,
+      review_gen = 0,
+      review_pending = false,
+      review_token = nil,
     }
     sessions[session_id] = current
   end
@@ -80,6 +90,14 @@ local function is_stop_phrase(text)
   value = value:gsub("%s+", " ")
   value = value:gsub("^[%p]+%s*", ""):gsub("%s*[%p]+$", "")
   return STOP_PHRASES[State.trim(value)] == true
+end
+
+local function clear_wait(goal)
+  goal.waiting = false
+  goal.wait_deadline = nil
+  goal.wait_reason = nil
+  goal.wait_started_at = nil
+  goal.wait_kind = nil
 end
 
 local function wait_timeout_deadline(goal)
@@ -114,10 +132,7 @@ end
 local function pause_stale_goal(session_id, current, goal)
   goal.status = "paused"
   goal.pause_reason = "the host restarted while the goal was active"
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.active_since = nil
   goal.reload_pending = false
   current.goal = goal
@@ -195,9 +210,7 @@ local function handle_timer(session_id)
   local wake_due = goal.waiting and wake_deadline and now >= wake_deadline
   local timeout_due = timeout_deadline and now >= timeout_deadline
   if wake_due and (not timeout_due or wake_deadline <= timeout_deadline) then
-    goal.waiting = false
-    goal.wait_deadline = nil
-    goal.wait_reason = nil
+    clear_wait(goal)
     goal.active_since = now
     M.save(session_id)
     M.refresh_hint(session_id)
@@ -250,17 +263,21 @@ The user set a goal for this session. Work toward it now.
 
 %s
 
-Keep working without asking for permission at every step. When the objective is met, call goal_complete with the goal id and concrete evidence. If work depends on an external event, arrange a wake source and call goal_wait. If the same blocker repeats for at least three goal turns, call goal_blocked with evidence.]],
+Keep working without asking for permission at every step. End your turn when you believe the objective is met or you are clearly blocked. Completion is verified automatically by an independent reviewer after your turn, so do not claim completion without concrete evidence. If a blocker needs user or external action, state it clearly in your final message.]],
     goal.id,
     objective_block(goal)
   )
 end
 
-function M.continue_text(goal, with_objective)
+function M.continue_text(goal, feedback, with_objective)
   local lines = {
     string.format("[MAKI GOAL CONTINUE id=%s]", goal.id),
-    "The goal is still active. Continue working toward it. Do not stop just to summarize progress. Call goal_complete with evidence when the objective is met, goal_wait after arranging an external wake source, or goal_blocked after the same blocker repeated for at least three goal turns.",
+    "The goal is still active. An independent reviewer has not verified completion yet. Continue working toward the objective. Do not stop just to summarize progress. End your turn when you believe the objective is met or you are clearly blocked; completion is verified automatically after your turn.",
   }
+  if feedback and ((feedback.reason and feedback.reason ~= "") or (feedback.next_step and feedback.next_step ~= "")) then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = State.reviewer_feedback_block(feedback.reason, feedback.next_step)
+  end
   if with_objective then
     lines[#lines + 1] = ""
     lines[#lines + 1] = objective_block(goal)
@@ -278,7 +295,9 @@ function M.resume_text(goal, text)
 The user resumed the goal with this instruction:
 %s
 
-%s]],
+%s
+
+End your turn when you believe the objective is met or you are clearly blocked; completion is verified automatically after your turn.]],
     goal.id,
     text,
     objective_block(goal)
@@ -301,12 +320,12 @@ function M.contract(session_id)
   if goal.waiting then
     lines[#lines + 1] = "[MAKI GOAL WAITING id=" .. goal.id .. "]"
     lines[#lines + 1] =
-      "The goal is waiting for an external wake. Do not start new work until a user message or a scheduled wake arrives."
+      "The goal is waiting for background work or provider recovery. Do not start new work until a user message or an automatic wake arrives."
   else
     lines[#lines + 1] = "[MAKI GOAL ACTIVE id=" .. goal.id .. "]"
     lines[#lines + 1] = "Keep working toward the objective below across turns."
     lines[#lines + 1] =
-      "Completion is unproven until you have evidence: call goal_complete with the exact goal_id and a summary of concrete evidence. Call goal_wait only after arranging an external wake source, and call it alone. Call goal_blocked only after the same blocker repeated for at least three goal turns, with reason and evidence. The user owns the objective; do not edit it yourself."
+      "End your turn when you believe the work is done or you are clearly blocked. Completion is verified automatically by an independent reviewer after your turn; do not claim completion without concrete evidence. If a blocker needs user or external action, state it clearly. The user owns the objective; do not edit it yourself."
   end
   lines[#lines + 1] = ""
   lines[#lines + 1] = objective_block(goal)
@@ -322,6 +341,7 @@ function M.start(session_id, objective, budget)
   if goal and (goal.status == "active" or goal.status == "paused" or goal.status == "blocked") then
     return nil, "a goal already exists; run /goal clear first"
   end
+  M.cancel_review(session_id)
   local now = State.now()
   goal = {
     version = 1,
@@ -359,10 +379,7 @@ function M.pause(session_id, reason)
   add_active_time(goal)
   goal.status = "paused"
   goal.pause_reason = reason or "paused by user"
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   M.cancel_timer(session_id)
   M.save(session_id)
@@ -384,6 +401,7 @@ function M.resume(session_id, text, budget)
   if budget and budget <= (goal.tokens_used or 0) then
     return nil, "the new budget must be above the tokens already used"
   end
+  M.cancel_review(session_id)
   if budget then
     goal.token_budget = budget
   end
@@ -392,10 +410,7 @@ function M.resume(session_id, text, budget)
   goal.blocker_reason = nil
   goal.blocker_evidence = nil
   goal.repeated_turns = nil
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   goal.active_since = State.now()
   goal.auto_turns = 0
@@ -421,10 +436,7 @@ function M.edit(session_id, objective, budget)
   if budget then
     goal.token_budget = budget
   end
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   goal.auto_turns = 0
   goal.no_progress_turns = 0
@@ -448,10 +460,7 @@ function M.complete(session_id, summary)
   add_active_time(goal)
   goal.status = "complete"
   goal.completion_summary = summary
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   M.cancel_timer(session_id)
   M.save(session_id)
@@ -469,10 +478,7 @@ function M.block(session_id, reason, evidence, repeated_turns)
   goal.blocker_reason = reason
   goal.blocker_evidence = evidence
   goal.repeated_turns = repeated_turns
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   M.cancel_timer(session_id)
   M.save(session_id)
@@ -487,48 +493,12 @@ function M.budget_limited(session_id)
   end
   add_active_time(goal)
   goal.status = "budget_limited"
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   M.cancel_timer(session_id)
   M.save(session_id)
   M.refresh_hint(session_id)
   return goal
-end
-
-function M.wait(session_id, reason, resume_after_ms)
-  local goal = M.get(session_id)
-  if not goal or goal.status ~= "active" then
-    return nil, "no active goal"
-  end
-  if goal.waiting then
-    return nil, "the goal is already waiting"
-  end
-  local settings = State.settings()
-  local delay = resume_after_ms
-  if delay == nil then
-    delay = settings.default_wait_ms
-  end
-  if delay and delay > 0 then
-    delay = math.max(10000, math.floor(delay))
-    goal.wait_deadline = State.now() + math.ceil(delay / 1000)
-  else
-    delay = nil
-    goal.wait_deadline = nil
-  end
-  goal.waiting = true
-  goal.wait_reason = reason
-  if not goal.wait_started_at then
-    goal.wait_started_at = State.now()
-  end
-  add_active_time(goal)
-  goal.active_since = nil
-  M.save(session_id)
-  M.refresh_hint(session_id)
-  M.schedule_timers(session_id)
-  return goal, delay
 end
 
 function M.clear(session_id)
@@ -538,10 +508,7 @@ function M.clear(session_id)
   end
   add_active_time(goal)
   goal.status = "cleared"
-  goal.waiting = false
-  goal.wait_deadline = nil
-  goal.wait_reason = nil
-  goal.wait_started_at = nil
+  clear_wait(goal)
   goal.reload_pending = false
   goal.active_since = nil
   M.cancel_timer(session_id)
@@ -550,7 +517,30 @@ function M.clear(session_id)
   return goal
 end
 
+function M.cancel_review(session_id)
+  local current = sessions[session_id]
+  if not current then
+    return
+  end
+  current.review_gen = (current.review_gen or 0) + 1
+  current.review_pending = false
+  local token = current.review_token
+  current.review_token = nil
+  if token then
+    token.cancelled = true
+    local task = token.task
+    token.task = nil
+    if task then
+      local ok, err = pcall(task.cancel, task)
+      if not ok then
+        warn("cancel review", err)
+      end
+    end
+  end
+end
+
 function M.forget(session_id)
+  M.cancel_review(session_id)
   M.cancel_timer(session_id)
   sessions[session_id] = nil
   maki.ui.set_status_hint(nil, { session = session_id })
@@ -577,7 +567,394 @@ local function charge(goal, usage)
     + (usage.cache_read_input_tokens or 0)
 end
 
+local function truncate_plain(text, limit)
+  text = tostring(text or "")
+  if #text <= limit then
+    return text
+  end
+  return text:sub(1, limit - 3) .. "..."
+end
+
+local function session_status(session_id)
+  local ok, snapshot = pcall(maki.session.read, { session = session_id })
+  if not ok then
+    return nil
+  end
+  return snapshot and snapshot.status or nil
+end
+
+local function model_spec_from_snapshot(session_id)
+  local ok, snapshot = pcall(maki.session.read, { session = session_id })
+  if not ok or type(snapshot) ~= "table" then
+    return nil
+  end
+  local model = snapshot.model
+  if type(model) == "string" then
+    return model
+  end
+  if type(model) == "table" then
+    if type(model.spec) == "string" then
+      return model.spec
+    end
+    if type(model.provider) == "string" and type(model.id) == "string" then
+      return model.provider .. "/" .. model.id
+    end
+  end
+  return nil
+end
+
+local function resolve_reviewer_model(session_id)
+  local parent_spec = model_spec_from_snapshot(session_id)
+  local provider
+  if parent_spec then
+    provider = parent_spec:match("^([^/]+)/")
+  end
+  local ok, model = pcall(maki.model.tier, "weak", provider)
+  if ok and type(model) == "table" and type(model.spec) == "string" and model.spec ~= "" then
+    return model.spec
+  end
+  return parent_spec
+end
+
+local function cleanup_reviewer_task(task_id)
+  if not task_id then
+    return
+  end
+  local ok, removed, err = pcall(maki.task.remove, task_id)
+  if not ok then
+    warn("reviewer cleanup", removed)
+  elseif not removed and err then
+    warn("reviewer cleanup", err)
+  end
+end
+
+local function call_reviewer(session_id, goal, evidence, model_spec)
+  local opts = {
+    session = session_id,
+    scope = "task",
+    system = Reviewer.system_prompt(),
+    tools = NO_TOOLS,
+    name = REVIEWER_NAME,
+  }
+  if model_spec then
+    opts.model_spec = model_spec
+  end
+  local ok, reviewer, setup_err = pcall(maki.agent.session, opts)
+  if not ok then
+    return nil, "reviewer setup failed: " .. tostring(reviewer), 0
+  end
+  if not reviewer then
+    return nil, "reviewer setup failed: " .. tostring(setup_err), 0
+  end
+  local task_id
+  local id_ok, id = pcall(function()
+    return reviewer:id()
+  end)
+  if id_ok then
+    task_id = id
+  end
+  local closed = false
+  local function close_reviewer()
+    if closed then
+      return
+    end
+    local close_ok, close_err = pcall(function()
+      reviewer:close()
+    end)
+    if close_ok then
+      closed = true
+    else
+      warn("close reviewer", close_err)
+    end
+  end
+  local hook_ok, hook_err = pcall(maki.async.on_cancel, function()
+    close_reviewer()
+  end)
+  if not hook_ok then
+    warn("reviewer cancel hook", hook_err)
+  end
+  local prompt = Reviewer.user_prompt(goal, evidence)
+  local prompt_ok, result, prompt_err = pcall(function()
+    return reviewer:prompt(prompt)
+  end)
+  close_reviewer()
+  cleanup_reviewer_task(task_id)
+  local tokens = 0
+  if type(result) == "table" then
+    tokens = (tonumber(result.input_tokens) or 0) + (tonumber(result.output_tokens) or 0)
+  end
+  if not prompt_ok then
+    return nil, "reviewer call failed: " .. tostring(result), tokens
+  end
+  if prompt_err then
+    return nil, "reviewer call failed: " .. tostring(prompt_err), tokens
+  end
+  if type(result) ~= "table" then
+    return nil, "reviewer returned no response", tokens
+  end
+  return tostring(result.text or ""), nil, tokens
+end
+
+local function run_review_attempts(session_id, goal)
+  local evidence, evidence_err = Reviewer.evidence(session_id)
+  if not evidence then
+    return {
+      error = "reviewer setup failed: cannot read transcript: " .. tostring(evidence_err),
+      tokens = 0,
+      evidence = "",
+    }
+  end
+  local model_spec = resolve_reviewer_model(session_id)
+  local total_tokens = 0
+  local last_err
+  for _ = 1, REVIEWER_MAX_ATTEMPTS do
+    local text, err, tokens = call_reviewer(session_id, goal, evidence, model_spec)
+    total_tokens = total_tokens + (tokens or 0)
+    if err then
+      return { error = err, tokens = total_tokens, evidence = evidence }
+    end
+    local verdict, parse_err = Reviewer.parse_verdict(text)
+    if verdict then
+      return { verdict = verdict, tokens = total_tokens, evidence = evidence }
+    end
+    last_err = parse_err
+  end
+  return {
+    error = tostring(last_err or "reviewer returned an unusable response"),
+    tokens = total_tokens,
+    evidence = evidence,
+  }
+end
+
+local function enforce_budget(session_id, goal)
+  if goal.token_budget and (goal.tokens_used or 0) >= goal.token_budget then
+    M.budget_limited(session_id)
+    return true
+  end
+  return false
+end
+
+local function enforce_limits(session_id, goal)
+  local settings = State.settings()
+  if settings.no_progress_turns > 0 and (goal.no_progress_turns or 0) >= settings.no_progress_turns then
+    M.pause(session_id, "no progress")
+    return true
+  end
+  if settings.max_automatic_turns > 0 and (goal.auto_turns or 0) >= settings.max_automatic_turns then
+    M.pause(session_id, "automatic turn limit")
+    return true
+  end
+  return false
+end
+
+local mark_background_wait
+local schedule_review
+
+local function review_is_current(current, token, goal_id, gen)
+  return token ~= nil
+    and not token.cancelled
+    and current.review_token == token
+    and current.review_gen == gen
+    and current.goal ~= nil
+    and current.goal.id == goal_id
+    and current.goal.status == "active"
+end
+
+local function maybe_schedule_pending(session_id)
+  local current = sessions[session_id]
+  if not current or not current.review_pending then
+    return
+  end
+  current.review_pending = false
+  if current.review_token then
+    return
+  end
+  local goal = M.get(session_id)
+  if not goal or goal.status ~= "active" or goal.waiting then
+    return
+  end
+  local status = session_status(session_id)
+  if status == "working" or status == "needs_input" then
+    mark_background_wait(session_id, goal, current)
+    return
+  end
+  if status ~= "idle" then
+    return
+  end
+  if enforce_budget(session_id, goal) then
+    return
+  end
+  if enforce_limits(session_id, goal) then
+    return
+  end
+  M.save(session_id)
+  M.refresh_hint(session_id)
+  schedule_review(session_id, "idle")
+end
+
+local function run_review(session_id, goal_id, gen, token)
+  local current = entry(session_id)
+  local goal = current.goal
+  if not goal or goal.id ~= goal_id then
+    if current.review_token == token then
+      current.review_token = nil
+    end
+    maybe_schedule_pending(session_id)
+    return
+  end
+  local outcome = run_review_attempts(session_id, goal)
+  local valid = review_is_current(current, token, goal_id, gen)
+  if current.review_token == token then
+    current.review_token = nil
+  end
+  if not valid then
+    maybe_schedule_pending(session_id)
+    return
+  end
+  goal = M.get(session_id)
+  if not goal or goal.status ~= "active" or goal.id ~= goal_id then
+    maybe_schedule_pending(session_id)
+    return
+  end
+  current.review_pending = false
+  if outcome.tokens and outcome.tokens > 0 then
+    goal.tokens_used = (goal.tokens_used or 0) + outcome.tokens
+  end
+  if outcome.error then
+    M.pause(session_id, "reviewer error: " .. truncate_plain(outcome.error, 200))
+    return
+  end
+  local verdict = outcome.verdict
+  local reason = (verdict and verdict.reason) or ""
+  if not verdict then
+    M.pause(session_id, "reviewer error: missing verdict")
+    return
+  end
+  if verdict.verdict == "done" then
+    local summary = reason ~= "" and reason or "reviewer verified completion"
+    local done, err = M.complete(session_id, summary)
+    if not done then
+      warn("complete", err)
+    end
+    return
+  elseif verdict.verdict == "continue" then
+    if enforce_budget(session_id, goal) then
+      return
+    end
+    if enforce_limits(session_id, goal) then
+      return
+    end
+    if goal.waiting then
+      clear_wait(goal)
+    end
+    if goal.active_since == nil then
+      goal.active_since = State.now()
+    end
+    M.cancel_timer(session_id)
+    M.save(session_id)
+    M.refresh_hint(session_id)
+    local with_objective = current.objective_reminder == true
+    if with_objective then
+      current.objective_reminder = false
+    end
+    M.wake(session_id, M.continue_text(goal, verdict, with_objective))
+    return
+  elseif verdict.verdict == "blocked" then
+    local evidence = outcome.evidence or ""
+    if evidence == "" then
+      evidence = reason ~= "" and reason or "reviewer reported a blocker"
+    end
+    local blocked, err = M.block(
+      session_id,
+      reason ~= "" and reason or "blocked by reviewer",
+      truncate_plain(evidence, MAX_BLOCKER_EVIDENCE),
+      3
+    )
+    if not blocked then
+      warn("block", err)
+    end
+    return
+  elseif verdict.verdict == "paused" then
+    M.pause(session_id, reason ~= "" and reason or "paused by reviewer")
+    return
+  else
+    M.pause(session_id, "reviewer error: unsupported verdict")
+    return
+  end
+end
+
+mark_background_wait = function(session_id, goal, current)
+  if not goal or goal.status ~= "active" then
+    return
+  end
+  if goal.waiting then
+    if goal.wait_kind == "background" then
+      M.schedule_timers(session_id)
+    end
+    return
+  end
+  add_active_time(goal)
+  goal.waiting = true
+  goal.wait_kind = "background"
+  goal.wait_reason = BACKGROUND_WAIT_REASON
+  goal.wait_deadline = nil
+  if not goal.wait_started_at then
+    goal.wait_started_at = State.now()
+  end
+  goal.active_since = nil
+  M.save(session_id)
+  M.refresh_hint(session_id)
+  M.schedule_timers(session_id)
+end
+
+schedule_review = function(session_id, status_hint)
+  local current = entry(session_id)
+  local goal = M.get(session_id)
+  if not goal or goal.status ~= "active" or goal.waiting then
+    return
+  end
+  if current.review_token then
+    current.review_pending = true
+    return
+  end
+  local status = status_hint or session_status(session_id)
+  if status == "working" or status == "needs_input" then
+    mark_background_wait(session_id, goal, current)
+    return
+  end
+  if status ~= "idle" then
+    return
+  end
+  current.review_gen = (current.review_gen or 0) + 1
+  local gen = current.review_gen
+  local goal_id = goal.id
+  local token = { gen = gen, goal_id = goal_id, cancelled = false }
+  current.review_token = token
+  current.review_pending = false
+  token.task = maki.async.spawn(function()
+    local ok, err = pcall(run_review, session_id, goal_id, gen, token)
+    if ok then
+      return
+    end
+    warn("review", err)
+    local active = sessions[session_id]
+    if not active or active.review_token ~= token then
+      return
+    end
+    active.review_token = nil
+    active.review_pending = false
+    if token.cancelled or active.review_gen ~= gen then
+      return
+    end
+    local active_goal = active.goal
+    if active_goal and active_goal.status == "active" and active_goal.id == goal_id then
+      M.pause(session_id, "reviewer error: " .. truncate_plain(tostring(err), 200))
+    end
+  end)
+end
+
 local function on_turn_start(session_id, text)
+  M.cancel_review(session_id)
   local goal = M.get(session_id)
   if not goal then
     return
@@ -600,9 +977,7 @@ local function on_turn_start(session_id, text)
     end
   end
   if goal.waiting then
-    goal.waiting = false
-    goal.wait_deadline = nil
-    goal.wait_reason = nil
+    clear_wait(goal)
     M.cancel_timer(session_id)
   end
   if goal.active_since == nil then
@@ -659,8 +1034,7 @@ local function on_turn_end(session_id, data)
     M.pause(session_id, "turn ended: " .. tostring(reason))
     return
   end
-  if goal.token_budget and (goal.tokens_used or 0) >= goal.token_budget then
-    M.budget_limited(session_id)
+  if enforce_budget(session_id, goal) then
     return
   end
   if goal.waiting then
@@ -681,30 +1055,25 @@ local function on_turn_end(session_id, data)
     M.refresh_hint(session_id)
     return
   end
-  local settings = State.settings()
-  if settings.no_progress_turns > 0 and (goal.no_progress_turns or 0) >= settings.no_progress_turns then
-    M.pause(session_id, "no progress")
+  local status = session_status(session_id)
+  if status == "working" or status == "needs_input" then
+    mark_background_wait(session_id, goal, current)
     return
   end
-  if settings.max_automatic_turns == 0 then
+  if enforce_limits(session_id, goal) then
+    return
+  end
+  if status == "idle" then
+    if goal.active_since == nil then
+      goal.active_since = State.now()
+    end
     M.save(session_id)
     M.refresh_hint(session_id)
-    return goal
-  end
-  if (goal.auto_turns or 0) >= settings.max_automatic_turns then
-    M.pause(session_id, "automatic turn limit")
+    schedule_review(session_id, "idle")
     return
-  end
-  if goal.active_since == nil then
-    goal.active_since = State.now()
   end
   M.save(session_id)
   M.refresh_hint(session_id)
-  local with_objective = current.objective_reminder == true
-  if with_objective then
-    current.objective_reminder = false
-  end
-  M.wake(session_id, M.continue_text(goal, with_objective))
 end
 
 local function on_turn_error(session_id, data)
@@ -730,6 +1099,7 @@ local function on_turn_error(session_id, data)
   add_active_time(goal)
   local reason = "provider error: " .. Status.truncate(message, 120)
   goal.waiting = true
+  goal.wait_kind = "provider"
   goal.wait_reason = reason
   goal.wait_deadline = nil
   if not goal.wait_started_at then
@@ -755,7 +1125,7 @@ local function on_compaction_done(session_id)
   local reminder = string.format(
     [[
 [MAKI GOAL REMINDER id=%s]
-The conversation history was compacted. The goal is still active. Re-read the objective below before continuing.
+The conversation history was compacted. The goal is still active. Re-read the objective below before continuing. End your turn when you believe the objective is met or you are clearly blocked; completion is verified automatically after your turn.
 
 %s]],
     goal.id,
@@ -767,19 +1137,53 @@ The conversation history was compacted. The goal is still active. Re-read the ob
   end
 end
 
-local function session_status(session_id)
-  local snapshot = maki.session.read({ session = session_id })
-  return snapshot and snapshot.status or nil
+local function on_status_changed(session_id, status)
+  if status ~= "idle" then
+    return
+  end
+  local current = sessions[session_id]
+  if not current then
+    return
+  end
+  local goal = M.get(session_id)
+  if not goal or goal.status ~= "active" then
+    return
+  end
+  if goal.waiting then
+    if goal.wait_kind ~= "background" then
+      return
+    end
+    clear_wait(goal)
+    M.cancel_timer(session_id)
+    if goal.active_since == nil then
+      goal.active_since = State.now()
+    end
+    if enforce_budget(session_id, goal) then
+      return
+    end
+    if enforce_limits(session_id, goal) then
+      return
+    end
+    M.save(session_id)
+    M.refresh_hint(session_id)
+    schedule_review(session_id, "idle")
+    return
+  end
+  maybe_schedule_pending(session_id)
 end
 
 local function dispatch_restore(session_id, current, goal)
   local status = session_status(session_id)
   if status == "idle" then
-    local with_objective = current.objective_reminder == true
-    if with_objective then
-      current.objective_reminder = false
+    if enforce_budget(session_id, goal) then
+      return
     end
-    M.wake(session_id, M.continue_text(goal, with_objective))
+    if enforce_limits(session_id, goal) then
+      return
+    end
+    M.save(session_id)
+    M.refresh_hint(session_id)
+    schedule_review(session_id, "idle")
   elseif status == "working" or status == "needs_input" then
     if not current.run then
       current.run = { origin = "goal", tool_calls = 0, recovered = true }
@@ -789,6 +1193,7 @@ end
 
 local function on_session_end(session_id, reason)
   local current = sessions[session_id]
+  M.cancel_review(session_id)
   if reason == "reload" then
     local goal = current and current.goal
     if not goal then
@@ -846,19 +1251,35 @@ local function restore_session(session_id)
     local timeout_due = timeout_deadline and timeout_deadline <= now
     local wake_wins = wake_due and (not timeout_due or wake_deadline <= timeout_deadline)
     if wake_wins then
-      goal.waiting = false
-      goal.wait_deadline = nil
-      goal.wait_reason = nil
+      clear_wait(goal)
       if goal.active_since == nil then
         goal.active_since = now
       end
       M.save(session_id)
       M.refresh_hint(session_id)
-      dispatch_restore(session_id, current, goal)
+      M.wake(session_id, M.continue_text(goal))
       return
     end
     if timeout_due then
       M.pause(session_id, "wait timed out")
+      return
+    end
+    local status = session_status(session_id)
+    if not goal.wait_deadline and status == "idle" then
+      clear_wait(goal)
+      M.cancel_timer(session_id)
+      if goal.active_since == nil then
+        goal.active_since = now
+      end
+      if enforce_budget(session_id, goal) then
+        return
+      end
+      if enforce_limits(session_id, goal) then
+        return
+      end
+      M.save(session_id)
+      M.refresh_hint(session_id)
+      schedule_review(session_id, "idle")
       return
     end
     if changed then
@@ -898,6 +1319,8 @@ function M.on_event(ev)
     on_compaction_done(session_id)
   elseif ev.event == "SessionFocusChanged" then
     restore_session(session_id)
+  elseif ev.event == "SessionStatusChanged" then
+    on_status_changed(session_id, data.status)
   elseif ev.event == "SessionEnd" then
     on_session_end(session_id, data.reason)
   elseif ev.event == "SessionReset" then

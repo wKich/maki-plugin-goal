@@ -1,7 +1,6 @@
 local Runtime = require("goal.runtime")
 
 require("goal.commands").register()
-require("goal.tools").register()
 
 maki.api.register_prompt_hint({
   slot = "after_instructions",
@@ -20,6 +19,7 @@ maki.api.create_autocmd({
   "TurnError",
   "CompactionDone",
   "SessionFocusChanged",
+  "SessionStatusChanged",
   "SessionEnd",
   "SessionReset",
 }, {

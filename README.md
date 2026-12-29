@@ -33,10 +33,11 @@ ln -s "$PWD" ~/.local/share/maki/site/pack/local/start/maki-plugin-goal
 /goal --tokens 100k Refactor the parser and keep tests green
 ```
 
-The agent receives the goal contract, continues automatically after each turn,
-and gets a short reminder after compaction. The model ends the loop with
-`goal_complete` (verified by an independent reviewer), `goal_blocked` after at
-least three goal turns, or `goal_wait` while waiting on external work.
+The agent receives the goal contract, works until it ends its turn, and gets a
+short reminder after compaction. After each eligible turn at idle, an
+independent no-tools reviewer checks the transcript and decides `done`,
+`continue`, `blocked`, or `paused`; goal control tools are not registered for
+the model.
 
 | Command | Action |
 | --- | --- |
@@ -66,10 +67,15 @@ goal: Make the test suite pass and fix the ... [paused 48320/100000 tok]
 
 A user message like `stop` or `pause the goal` pauses the active goal. Limits
 default to 25 automatic model turns, 3 turns without a tool call, and a 30
-minute continuous wait; change them with `/goal settings`.
+minute continuous wait (provider recovery or background work delaying review);
+change them with `/goal settings` (`max_automatic_turns`,
+`no_progress_turns`, `wait_timeout_ms`). Reviewer failures retry once, then
+pause the goal with a reviewer-error reason.
 
 Currently TUI only: headless and ACP sessions cannot be woken for continuation
-yet. See [CORE_CHANGES.md](CORE_CHANGES.md) for host assumptions and
+yet. The automatic review runs in a separate no-tools session because maki has
+no plugin idle hook, no full-context `session.generate`, and no background-job
+visibility; see [CORE_CHANGES.md](CORE_CHANGES.md) for host assumptions and
 [openspec/specs/goal-mode/spec.md](openspec/specs/goal-mode/spec.md) for the
 full behavior spec.
 

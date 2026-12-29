@@ -61,6 +61,7 @@ local function cmd_start(session_id, args)
 end
 
 local function cmd_pause(session_id)
+  Runtime.cancel_review(session_id)
   local goal, err = Runtime.pause(session_id, "paused by user")
   if not goal then
     notify(err)
@@ -97,6 +98,7 @@ local function cmd_edit(session_id, args)
     notify(string.format("objective is limited to %d characters", State.max_objective()))
     return
   end
+  Runtime.cancel_review(session_id)
   local goal, edit_err = Runtime.edit(session_id, objective, budget)
   if not goal then
     notify(edit_err)
@@ -106,6 +108,7 @@ local function cmd_edit(session_id, args)
 end
 
 local function cmd_clear(session_id)
+  Runtime.cancel_review(session_id)
   local goal, err = Runtime.clear(session_id)
   if not goal then
     notify(err)
@@ -120,10 +123,9 @@ local function cmd_settings(args)
   if args == "" then
     notify(
       string.format(
-        "max_automatic_turns=%d no_progress_turns=%d default_wait_ms=%d wait_timeout_ms=%d",
+        "max_automatic_turns=%d no_progress_turns=%d wait_timeout_ms=%d",
         settings.max_automatic_turns,
         settings.no_progress_turns,
-        settings.default_wait_ms,
         settings.wait_timeout_ms
       )
     )
@@ -164,7 +166,7 @@ local function help()
     "/goal resume [--tokens N] [text]  resume a paused or blocked goal",
     "/goal edit [--tokens N] <obj>     change the objective",
     "/goal clear                       archive the goal",
-    "/goal settings [key value]        show or change limits",
+    "/goal settings [key value]        show or change limits (max_automatic_turns, no_progress_turns, wait_timeout_ms)",
   }, "\n")
 end
 

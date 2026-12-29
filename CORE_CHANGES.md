@@ -1,9 +1,10 @@
 # Core changes required for full goal-mode parity
 
-The Lua plugin in this repository implements the narumiruna/pi-goal model on
-top of maki's existing mailbox, autocmd, and prompt-hint APIs. This document
-records the host changes needed for the parts Lua cannot reach, in priority
-order.
+The Lua plugin in this repository implements a tool-less goal loop on top of
+maki's existing mailbox, autocmd, and prompt-hint APIs: the model works and
+ends its turn, and an independent no-tools reviewer decides the outcome. This
+document records the host changes needed for the parts Lua cannot reach, in
+priority order.
 
 Legend: **P0** blocks non-TUI goal mode; **P1** removes a behavioral difference;
 **P2** is optional parity; **P3** is presentational.
@@ -27,8 +28,16 @@ Legend: **P0** blocks non-TUI goal mode; **P1** removes a behavioral difference;
 - **Per-session state and timers.** `maki.session.data_dir()` scopes plugin
   files to one session; `maki.async.spawn`/`sleep` provide wake timers; the
   `TurnStart`, `ToolStart`, `TurnEnd`, `TurnError`, `CompactionDone`,
-  `SessionFocusChanged`, `SessionEnd`, and `SessionReset` autocmds provide the
-  counters and lifecycle signals.
+  `SessionFocusChanged`, `SessionStatusChanged`, `SessionEnd`, and
+  `SessionReset` autocmds provide the counters and lifecycle signals.
+- **Tool-less reviewer tasks.** `TurnEnd` plus `maki.session.read().status`
+  and `SessionStatusChanged` approximate an idle hook without a host change.
+  An eligible turn ending at idle opens a no-tools reviewer with
+  `maki.agent.session({ session = id, scope = "task", tools = {} })`, charges
+  its tokens to the goal, and fails closed after one unusable response.
+  Bounded evidence comes from `maki.session.messages`. The separate reviewer
+  session, status-based idle approximation, and background-job gap below are
+  the remaining host differences.
 - **Token accounting.** `TurnEnd` carries per-run token usage and `num_turns`
   (`maki-lua/src/agent_autocmd.rs:72`), so goal-origin turns charge terminal
   turns and model round-trips without counting compaction summaries.
@@ -39,9 +48,9 @@ Legend: **P0** blocks non-TUI goal mode; **P1** removes a behavioral difference;
   previous plugin process using a per-load `boot` identity. Reload restores
   driving; a real restart still pauses because no host-owned driver exists.
 
-No core change is needed for one goal per session, the three terminal tools,
-automatic-turn and no-progress limits, wait deadlines, status hints, or
-settings.
+No core change is needed for one goal per session, the tool-less contract,
+automatic-turn and no-progress limits, wait timeouts, status hints, settings,
+or reviewer verdict application.
 
 ## P0: non-TUI wake consumer
 
@@ -72,8 +81,9 @@ Needed:
   in automation. Reuse `--max-turns`/`--max-budget-usd` or a plugin-declared
   limit.
 
-Acceptance: `maki -p "/goal <objective>"` continues until a terminal tool or
-the configured limit; ACP does the same; a queued user message still wins.
+Acceptance: `maki -p "/goal <objective>"` continues until the reviewer settles
+the goal or the configured limit; ACP does the same; a queued user message
+still wins.
 
 ## P1: cancel a pending wake
 
@@ -94,25 +104,71 @@ Workaround today: the continuation text names the goal id, the tools reject a
 stale id, and an inactive contract is appended. A cancelled goal can still cost
 one model turn.
 
-## P1: early turn termination from a terminal tool
+## P1: plugin idle hook
 
-`goal_complete`, `goal_blocked`, and `goal_wait` cannot end the run. The agent
-continues until the model chooses to stop.
+The plugin has no host signal for "this chat is now idle and safe to review".
+`TurnEnd` can fire while host background work still keeps the session working,
+and there is no plugin-visible list of the bash tool's background jobs.
 
 Evidence:
 
-- Tool handlers return text or `{ llm_output, is_error }`; no stop flag
-  (`maki-lua/src/api/AGENTS.md`, error convention).
-- The agent loop decides whether to issue another request; the tool result does
-  not end the batch (`maki-agent/src/agent/run.rs`).
+- `TurnEnd` fires at the end of every main-session turn, including turns with
+  host background work still running (`maki-lua/src/agent_autocmd.rs:72`).
+- `SessionStatusChanged` reports `working`, `needs_input`, or `idle`, and stays
+  `working` while a background task the session waits on still runs
+  (`maki-lua/src/api/autocmd.rs`).
+- A plugin cannot inspect the bash tool's background jobs, so it cannot tell
+  whether an external process will wake the session later.
 
-Needed: a `stop = true` field in a tool result, or
-`ctx:finish({ stop = true })`, which ends the tool batch and the run after
-delivering the result. pi-goal relies on this for `goal_complete` and
-`goal_wait`.
+Needed: a plugin idle hook that fires once the session and its host background
+work are settled, plus visibility into session-owned background jobs.
 
-Workaround today: the tool text tells the model to stop; a misbehaving model
-gets one extra response, and the plugin's limit counters apply.
+Workaround today: after a goal turn ends, check `maki.session.read().status`.
+Idle schedules one review; `working` or `needs_input` enters a background wait
+bounded by `wait_timeout_ms`, and `SessionStatusChanged("idle")` clears it and
+schedules the review. A long-running background job can still hit the wait
+timeout and pause the goal even while host work is still running; that reason
+is shown and documented.
+
+## P1: full-context reviewer generation
+
+Reviewer decisions use a separate no-tools background subagent with bounded
+transcript evidence, not a review of the session's own full context.
+
+Evidence:
+
+- `maki.agent.session({ session = id, ... })` opens a background session that
+  borrows the chat's model and permissions, but it has its own history and
+  does not share the parent's prompt cache (`maki-lua/src/api/agent.rs`).
+- There is no plugin `session.generate` or same-session generation with
+  `toolChoice: none` (`maki-lua/src/api/session.rs`).
+
+Needed: a plugin-facing full-context generation call that runs without tools
+on the active session context and reuses its prompt cache.
+
+Workaround today: `Reviewer.evidence` reads `maki.session.messages({ session =
+id })`, starts after the last `[MAKI GOAL` control message, and bounds the
+excerpt to 16k characters. The objective stays separately escaped. Reviewer
+tokens are charged to the goal, and the task is removed best-effort after
+closing the session.
+
+## P1: background job visibility
+
+A plugin cannot see the bash tool's background jobs or know when they finish.
+
+Evidence:
+
+- The bash tool keeps background jobs in the host, and no Lua API lists them
+  for plugins (`maki-lua/src/api/job.rs` exposes only jobs the plugin started).
+- `SessionStatusChanged` reports the aggregate session status, not the job
+  list or expected completion time.
+
+Needed: plugin-visible session-owned background job metadata, or an idle hook
+that already accounts for them (see above).
+
+Workaround today: rely on session status and `wait_timeout_ms`; the status
+text explains when a wait timed out. The background wait itself does not count
+against automatic-turn or no-progress limits until it ends.
 
 ## P1: pause aborts the in-flight turn
 
@@ -193,9 +249,11 @@ current checkout uses `set_status_hint`. Presentational only.
 - A mailbox wake starts exactly one run after queued input drains, and a user
   prompt wins (`maki-ui/src/app/tests.rs`, `a_pending_wake_is_work_only_while_it_may_run`).
 - A cancelled wake produces no turn (after P1).
-- A tool returning `stop = true` ends the run with no further request (after
-  P1).
-- `maki -p` and ACP continue a goal until a terminal tool or limit (after P0).
+- A plugin idle hook fires once after a turn and its host background work
+  settle, and a background-job wait clears on that signal instead of the
+  timeout (after P1).
+- `maki -p` and ACP continue a goal until the reviewer settles it or a limit
+  (after P0).
 - A fork inherits the goal (after P2).
 - Turn source is correct for user, wake, and plugin prompts (after P2).
 
