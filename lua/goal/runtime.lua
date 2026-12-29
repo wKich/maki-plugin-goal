@@ -6,6 +6,8 @@ local M = {}
 
 local sessions = {}
 
+local handle_wait_timeout
+
 local BACKGROUND_WAIT_REASON = "waiting for background work"
 local REVIEWER_MAX_ATTEMPTS = 2
 local MAX_BLOCKER_EVIDENCE = 4000
@@ -64,10 +66,18 @@ local function entry(session_id)
       review_gen = 0,
       review_pending = false,
       review_token = nil,
+      expected_wake = false,
     }
     sessions[session_id] = current
   end
   return current
+end
+
+local function clear_expected_wake(session_id)
+  local current = sessions[session_id]
+  if current then
+    current.expected_wake = false
+  end
 end
 
 local function warn(action, err)
@@ -218,8 +228,7 @@ local function handle_timer(session_id)
     return
   end
   if timeout_due then
-    local waited = math.max(0, now - (goal.wait_started_at or now))
-    M.pause(session_id, "wait timed out after " .. Status.duration(waited))
+    handle_wait_timeout(session_id, goal, false, now)
     return
   end
   M.schedule_timers(session_id)
@@ -251,7 +260,9 @@ function M.wake(session_id, text, display)
   local ok, err = maki.session.notify(text, { session = session_id, wake = true, display = display })
   if not ok then
     warn("wake", err)
+    return ok, err
   end
+  entry(session_id).expected_wake = true
   return ok, err
 end
 
@@ -381,6 +392,7 @@ function M.pause(session_id, reason)
   goal.pause_reason = reason or "paused by user"
   clear_wait(goal)
   goal.reload_pending = false
+  clear_expected_wake(session_id)
   M.cancel_timer(session_id)
   M.save(session_id)
   M.refresh_hint(session_id)
@@ -440,6 +452,7 @@ function M.edit(session_id, objective, budget)
   goal.reload_pending = false
   goal.auto_turns = 0
   goal.no_progress_turns = 0
+  clear_expected_wake(session_id)
   M.cancel_timer(session_id)
   if goal.status == "active" then
     goal.active_since = State.now()
@@ -511,6 +524,7 @@ function M.clear(session_id)
   clear_wait(goal)
   goal.reload_pending = false
   goal.active_since = nil
+  clear_expected_wake(session_id)
   M.cancel_timer(session_id)
   M.save(session_id)
   M.refresh_hint(session_id)
@@ -542,6 +556,7 @@ end
 function M.forget(session_id)
   M.cancel_review(session_id)
   M.cancel_timer(session_id)
+  clear_expected_wake(session_id)
   sessions[session_id] = nil
   maki.ui.set_status_hint(nil, { session = session_id })
 end
@@ -750,6 +765,46 @@ end
 local mark_background_wait
 local schedule_review
 
+local function finish_background_wait(session_id, goal)
+  clear_wait(goal)
+  M.cancel_timer(session_id)
+  if goal.active_since == nil then
+    goal.active_since = State.now()
+  end
+  if enforce_budget(session_id, goal) then
+    return
+  end
+  if enforce_limits(session_id, goal) then
+    return
+  end
+  M.save(session_id)
+  M.refresh_hint(session_id)
+  schedule_review(session_id, "idle")
+end
+
+handle_wait_timeout = function(session_id, goal, restore, now)
+  now = now or State.now()
+  if goal.wait_kind == "background" then
+    local status = session_status(session_id)
+    if status == "idle" then
+      finish_background_wait(session_id, goal)
+      return
+    end
+    if status == "working" or status == "needs_input" then
+      goal.wait_started_at = now
+      M.save(session_id)
+      M.schedule_timers(session_id)
+      return
+    end
+  end
+  if restore then
+    M.pause(session_id, "wait timed out")
+    return
+  end
+  local waited = math.max(0, now - (goal.wait_started_at or now))
+  M.pause(session_id, "wait timed out after " .. Status.duration(waited))
+end
+
 local function review_is_current(current, token, goal_id, gen)
   return token ~= nil
     and not token.cancelled
@@ -955,12 +1010,21 @@ end
 
 local function on_turn_start(session_id, text)
   M.cancel_review(session_id)
+  local current = entry(session_id)
+  local origin = "user"
+  if text == "" then
+    if current.expected_wake then
+      origin = "goal"
+    else
+      origin = "host"
+    end
+  end
+  current.expected_wake = false
+  current.run = { origin = origin, tool_calls = 0 }
   local goal = M.get(session_id)
   if not goal then
     return
   end
-  local current = entry(session_id)
-  current.run = { origin = (text == "" and "goal" or "user"), tool_calls = 0 }
   if goal.status ~= "active" then
     M.refresh_hint(session_id)
     return
@@ -1002,7 +1066,7 @@ local function on_turn_end(session_id, data)
   if not goal then
     return
   end
-  if run and run.origin == "goal" then
+  if run and (run.origin == "goal" or run.origin == "host") then
     charge(goal, data.usage)
     local turns = tonumber(data.num_turns)
     if not turns or turns < 1 or turns ~= math.floor(turns) then
@@ -1044,11 +1108,11 @@ local function on_turn_end(session_id, data)
   end
   if run.origin == "goal" then
     goal.wait_started_at = nil
-    if run.tool_calls == 0 then
-      goal.no_progress_turns = (goal.no_progress_turns or 0) + 1
-    else
-      goal.no_progress_turns = 0
-    end
+  end
+  if run.tool_calls > 0 then
+    goal.no_progress_turns = 0
+  elseif run.origin == "goal" then
+    goal.no_progress_turns = (goal.no_progress_turns or 0) + 1
   end
   if run.stop_requested then
     M.save(session_id)
@@ -1153,20 +1217,7 @@ local function on_status_changed(session_id, status)
     if goal.wait_kind ~= "background" then
       return
     end
-    clear_wait(goal)
-    M.cancel_timer(session_id)
-    if goal.active_since == nil then
-      goal.active_since = State.now()
-    end
-    if enforce_budget(session_id, goal) then
-      return
-    end
-    if enforce_limits(session_id, goal) then
-      return
-    end
-    M.save(session_id)
-    M.refresh_hint(session_id)
-    schedule_review(session_id, "idle")
+    finish_background_wait(session_id, goal)
     return
   end
   maybe_schedule_pending(session_id)
@@ -1194,6 +1245,7 @@ end
 local function on_session_end(session_id, reason)
   local current = sessions[session_id]
   M.cancel_review(session_id)
+  clear_expected_wake(session_id)
   if reason == "reload" then
     local goal = current and current.goal
     if not goal then
@@ -1261,25 +1313,12 @@ local function restore_session(session_id)
       return
     end
     if timeout_due then
-      M.pause(session_id, "wait timed out")
+      handle_wait_timeout(session_id, goal, true, now)
       return
     end
     local status = session_status(session_id)
     if not goal.wait_deadline and status == "idle" then
-      clear_wait(goal)
-      M.cancel_timer(session_id)
-      if goal.active_since == nil then
-        goal.active_since = now
-      end
-      if enforce_budget(session_id, goal) then
-        return
-      end
-      if enforce_limits(session_id, goal) then
-        return
-      end
-      M.save(session_id)
-      M.refresh_hint(session_id)
-      schedule_review(session_id, "idle")
+      finish_background_wait(session_id, goal)
       return
     end
     if changed then

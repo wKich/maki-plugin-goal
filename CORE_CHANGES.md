@@ -20,7 +20,11 @@ Legend: **P0** blocks non-TUI goal mode; **P1** removes a behavioral difference;
 - **Goal-owned run detection.** A mailbox wake starts a run with an empty user
   message, and the UI fires `TurnStart` with empty text
   (`maki-ui/src/app/queue.rs:315`, `queue.rs:336`). A user prompt carries text.
-  The plugin uses this instead of a new source field.
+  The plugin tracks whether its own `maki.session.notify(..., { wake = true })`
+  succeeded: an empty-text turn with that expected wake is `goal` origin, and
+  an empty-text turn without it is a `host` origin wake (such as host
+  background-task completion). The plugin uses this instead of a new source
+  field.
 - **Append-only goal contract.** `register_prompt_hint` contributes to the
   system prompt and later changes are context updates
   (`maki-lua/src/api/tool.rs:1129`, `maki-agent/src/agent/frame.rs:368`). The
@@ -39,8 +43,10 @@ Legend: **P0** blocks non-TUI goal mode; **P1** removes a behavioral difference;
   session, status-based idle approximation, and background-job gap below are
   the remaining host differences.
 - **Token accounting.** `TurnEnd` carries per-run token usage and `num_turns`
-  (`maki-lua/src/agent_autocmd.rs:72`), so goal-origin turns charge terminal
-  turns and model round-trips without counting compaction summaries.
+  (`maki-lua/src/agent_autocmd.rs:72`), so goal- and host-origin automatic turns
+  charge terminal turns and model round-trips without counting compaction
+  summaries. Host-woken turns do not count as no-progress, and a host-woken turn
+  that calls a tool resets the no-progress counter.
 - **Reload and restart signals.** `SessionEnd` distinguishes `reload` from
   `shutdown`/`replaced`/`completed`/`delete`/`reset`/`load`, and
   `SessionFocusChanged` fires after `/reload`. The plugin marks reload-pending
@@ -125,10 +131,12 @@ work are settled, plus visibility into session-owned background jobs.
 
 Workaround today: after a goal turn ends, check `maki.session.read().status`.
 Idle schedules one review; `working` or `needs_input` enters a background wait
-bounded by `wait_timeout_ms`, and `SessionStatusChanged("idle")` clears it and
-schedules the review. A long-running background job can still hit the wait
-timeout and pause the goal even while host work is still running; that reason
-is shown and documented.
+with `wait_timeout_ms` as a periodic status check rather than a pause. When the
+check fires, `working`/`needs_input` renews the wait and re-arms the timer,
+`idle` clears the wait and schedules the review, and only an unavailable status
+pauses the goal. `SessionStatusChanged("idle")` also clears the wait and
+schedules the review. A long-running background job therefore keeps the goal
+visibly waiting instead of pausing it while host work is still running.
 
 ## P1: full-context reviewer generation
 
@@ -166,9 +174,10 @@ Evidence:
 Needed: plugin-visible session-owned background job metadata, or an idle hook
 that already accounts for them (see above).
 
-Workaround today: rely on session status and `wait_timeout_ms`; the status
-text explains when a wait timed out. The background wait itself does not count
-against automatic-turn or no-progress limits until it ends.
+Workaround today: rely on session status and `wait_timeout_ms` as a background
+wait status check; the status text explains when a wait timed out. The
+background wait itself does not count against automatic-turn or no-progress
+limits until it ends.
 
 ## P1: pause aborts the in-flight turn
 

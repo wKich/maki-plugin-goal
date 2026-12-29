@@ -67,10 +67,15 @@ goal: Make the test suite pass and fix the ... [paused 48320/100000 tok]
 
 A user message like `stop` or `pause the goal` pauses the active goal. Limits
 default to 25 automatic model turns, 3 turns without a tool call, and a 30
-minute continuous wait (provider recovery or background work delaying review);
-change them with `/goal settings` (`max_automatic_turns`,
-`no_progress_turns`, `wait_timeout_ms`). Reviewer failures retry once, then
-pause the goal with a reviewer-error reason.
+minute wait timeout; change them with `/goal settings` (`max_automatic_turns`,
+`no_progress_turns`, `wait_timeout_ms`). A background wait's timeout is a status
+check: while the session reports `working` or `needs_input` the wait is renewed
+instead of pausing, and when the session is `idle` the wait clears and the
+reviewer is scheduled; provider-error and legacy waits still pause when the
+timeout expires. Turns woken by host background-task completion are charged to
+active goals as automatic turns, but only plugin-woken goal turns count as
+no-progress when they end without a tool call. Reviewer failures retry once,
+then pause the goal with a reviewer-error reason.
 
 Currently TUI only: headless and ACP sessions cannot be woken for continuation
 yet. The automatic review runs in a separate no-tools session because maki has
